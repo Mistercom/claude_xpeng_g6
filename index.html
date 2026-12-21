@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>G6 OBD Monitor</title>
+<style>
+body{margin:0;padding:16px;background:#0f1318;color:#e8edf2;font-family:system-ui,sans-serif}
+button{font-size:20px;padding:14px 22px;border:0;border-radius:10px;background:#2f7df6;color:#fff;margin-right:8px}
+#status{margin:12px 0;font-size:18px}
+#grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(180px,1fr))}
+.card{background:#1b222b;border-radius:12px;padding:12px}
+.card small{color:#93a1b0}
+.card b{display:block;font-size:34px;margin-top:4px}
+pre{background:#000;padding:10px;border-radius:8px;height:180px;overflow:auto;font-size:12px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<button id="btn">เชื่อมต่อ</button>
+<div id="status">ยังไม่ได้เชื่อมต่อ</div>
+<div id="grid"></div>
+<details><summary>Log</summary><pre id="log"></pre></details>
+<script>
+const SERVICES = ['e7810a71-73ae-499d-8c15-faa9aef0c3f2', 0x18f0, 0xfff0, 0xffe0];
+const BMS = ['704','784'], VCU = ['7E0','7E8'];
+const u = d => d.reduce((a,b) => a*256+b, 0);
+const two = d => u(d.slice(0,2));
+// [pid, ชื่อ, หน่วย, ECU ที่จะลองตามลำดับ, สูตร, ทศนิยม]
+const PIDS = [
+ ['1109','SOC','%',[BMS], d=>two(d)/10, 1],
+ ['1101','แรงดัน HV','V',[BMS], d=>two(d)/10, 1],
+ ['1103','กระแส HV','A',[BMS], d=>two(d)/2-1600, 1],
+ ['110A','SOH','%',[BMS], d=>two(d)/10, 1],
+ ['1107','อุณหภูมิแบตสูงสุด','°C',[BMS], d=>d[0]-40, 0],
+ ['1108','อุณหภูมิแบตต่ำสุด','°C',[BMS], d=>d[0]-40, 0],
+ ['1105','เซลล์สูงสุด','V',[BMS], d=>two(d)/1000, 3],
+ ['1106','เซลล์ต่ำสุด','V',[BMS], d=>two(d)/1000, 3],
+ ['0104','ความเร็ว','km/h',[VCU,BMS], d=>two(d)/100, 0],
+ ['0101','เลขไมล์','km',[VCU,BMS], d=>u(d.slice(0,3)), 0],
+ ['0102','แบต 12V','V',[VCU,BMS], d=>d.length>1 ? two(d)/100 : d[0]/10, 1],
+ ['0327','น้ำหล่อเย็นมอเตอร์','°C',[VCU], d=>d[0]/2-40, 1],
+ ['0328','น้ำหล่อเย็นแบต','°C',[VCU], d=>d[0]/2-40, 1]
+];
+
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function log(s){ const l=$('log'); l.textContent=(l.textContent+s+'\n').slice(-6000); l.scrollTop=l.scrollHeight; }
+const status = s => { $('status').textContent=s; log(s); };
+PIDS.forEach(p => $('grid').insertAdjacentHTML('beforeend',
+  `<div class="card"><small>${p[1]} (${p[2]})</small><b id="v${p[0]}">—</b></div>`));
+
+let device, tx, buffer = '', done, busy = false, session = 0, header = '';
+const watched = new WeakSet();
+
+function onData(e){
+  buffer += new TextDecoder().decode(e.target.value);
+  if (buffer.includes('>') && done) { done(buffer); done = null; }
+}
+
+async function send(cmd, timeout = 3000){
+  buffer = '';
+  const reply = new Promise((ok, fail) => {
+    const t = setTimeout(() => { done = null; fail(new Error('หมดเวลา: ' + cmd)); }, timeout);
+    done = s => { clearTimeout(t); ok(s); };
+  });
+  reply.catch(() => {});
+  const bytes = new TextEncoder().encode(cmd + '\r');
+  if (tx.properties.writeWithoutResponse) await tx.writeValueWithoutResponse(bytes);
+  else await tx.writeValue(bytes);
+  const r = await reply;
+  log(cmd + ' → ' + r.replace(/[\r\n>]+/g, ' ').trim());
+  return r;
+}
+
+async function openPort(server){
+  for (const service of await server.getPrimaryServices()) {
+    const chars = await service.getCharacteristics();
+    const n = chars.find(c => c.properties.notify || c.properties.indicate);
+    const w = chars.find(c => c.properties.write || c.properties.writeWithoutResponse);
+    if (n && w) {
+      await n.startNotifications();
+      n.addEventListener('characteristicvaluechanged', onData);
+      tx = w;
+      return;
+    }
+  }
+  throw new Error('ไม่พบช่องรับส่งข้อมูลของอะแดปเตอร์');
+}
+
+function parse(reply, rx, pid){
+  for (const line of reply.replace(/ /g,'').split(/[\r\n>]+/)) {
+    if (!line.startsWith(rx) || line.substr(5,6) !== '62' + pid) continue;
+    const len = parseInt(line.substr(3,2), 16) - 3;
+    const data = (line.substr(11).match(/../g) || []).slice(0, len).map(h => parseInt(h,16));
+    if (len > 0 && data.length === len) return data;
+  }
+  return null;
+}
+
+async function read(pid, [req, rx]){
+  if (header !== req) { header = ''; await send('ATSH' + req); await send('ATCRA' + rx); header = req; }
+  return parse(await send('22' + pid), rx, pid);
+}
+
+async function poll(mine){
+  header = '';
+  for (const c of ['ATZ','ATE0','ATL0','ATS0','ATH1','ATSP6','ATAT1']) {
+    await send(c, 5000);
+    if (c === 'ATZ') await sleep(500);
+  }
+  status('กำลังอ่านค่า: ' + (device.name || 'OBD'));
+  const found = {};
+  while (mine === session && device.gatt.connected) {
+    for (const [pid,, , ecus, formula, digits] of PIDS) {
+      if (mine !== session || !device.gatt.connected) return;
+      let data = null;
+      for (const ecu of found[pid] ? [found[pid]] : ecus) {
+        data = await read(pid, ecu);
+        if (data) { found[pid] = ecu; break; }
+      }
+      $('v' + pid).textContent = data ? formula(data).toFixed(digits) : '—';
+    }
+    await sleep(1000);
+  }
+}
+
+async function connect(){
+  if (busy || !device) return;
+  busy = true;
+  const mine = ++session;
+  try {
+    status('กำลังเชื่อมต่อ…');
+    const server = await device.gatt.connect();
+    await openPort(server);
+    await poll(mine);
+  } catch (e) {
+    status('ผิดพลาด: ' + e.message + ' — ลองใหม่ใน 5 วินาที');
+    if (device.gatt.connected) device.gatt.disconnect();
+  } finally {
+    busy = false;
+    if (mine === session) setTimeout(connect, 5000);
+  }
+}
+
+function use(d){
+  device = d;
+  if (!watched.has(d)) {
+    watched.add(d);
+    d.addEventListener('gattserverdisconnected', () => status('หลุดการเชื่อมต่อ กำลังต่อใหม่'));
+  }
+  connect();
+}
+
+async function autoConnect(){
+  if (busy || device) return;
+  if (!navigator.bluetooth.getDevices) return status('เบราว์เซอร์นี้ต่ออัตโนมัติไม่ได้ ให้กด "เชื่อมต่อ"');
+  const list = await navigator.bluetooth.getDevices();
+  const d = list.find(x => /vlink/i.test(x.name || '')) || list[0];
+  if (d) use(d); else status('ครั้งแรกให้กด "เชื่อมต่อ" แล้วเลือก IOS-Vlink');
+}
+
+$('btn').onclick = async () => {
+  try {
+    const d = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: SERVICES });
+    if (device && device !== d && device.gatt.connected) device.gatt.disconnect();
+    use(d);
+  } catch (e) { status('ไม่ได้เลือกอุปกรณ์: ' + e.message); }
+};
+
+if (navigator.bluetooth) autoConnect().catch(e => status(e.message));
+else { status('เบราว์เซอร์นี้ไม่รองรับ Web Bluetooth (ต้องเปิดผ่าน https)'); $('btn').disabled = true; }
+</script>
+</body>
+</html>
