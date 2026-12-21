@@ -18,6 +18,7 @@ pre{background:#000;padding:10px;border-radius:8px;height:180px;overflow:auto;fo
 <body>
 <button id="btn">เชื่อมต่อ</button>
 <div id="status">ยังไม่ได้เชื่อมต่อ</div>
+<div id="diag" style="color:#93a1b0;margin-bottom:12px;font-size:14px"></div>
 <div id="grid"></div>
 <details><summary>Log</summary><pre id="log"></pre></details>
 <script>
@@ -151,12 +152,28 @@ function use(d){
   connect();
 }
 
+function diag(count){
+  const b = navigator.bluetooth, v = navigator.userAgent.match(/Chrome\/(\d+)/);
+  $('diag').textContent = 'Chrome ' + (v ? v[1] : '?') +
+    ' | getDevices: ' + (b.getDevices ? 'มี' : 'ไม่มี') +
+    ' | อุปกรณ์ที่จำไว้: ' + count +
+    ' | watchAdvertisements: ' + (window.BluetoothDevice?.prototype.watchAdvertisements ? 'มี' : 'ไม่มี');
+}
+
 async function autoConnect(){
   if (busy || device) return;
+  diag('-');
   if (!navigator.bluetooth.getDevices) return status('เบราว์เซอร์นี้ต่ออัตโนมัติไม่ได้ ให้กด "เชื่อมต่อ"');
   const list = await navigator.bluetooth.getDevices();
   const d = list.find(x => /vlink/i.test(x.name || '')) || list[0];
-  if (d) use(d); else status('ครั้งแรกให้กด "เชื่อมต่อ" แล้วเลือก IOS-Vlink');
+  diag(list.length);
+  if (!d) return status('เบราว์เซอร์ไม่ได้จำอุปกรณ์ไว้ ให้กด "เชื่อมต่อ"');
+  // บางเบราว์เซอร์ต้องสแกนเจออุปกรณ์ก่อนจึงจะต่อได้หลังรีโหลด
+  if (d.watchAdvertisements) {
+    d.addEventListener('advertisementreceived', () => connect(), { once: true });
+    d.watchAdvertisements().catch(e => log('watchAdvertisements: ' + e.message));
+  }
+  use(d);
 }
 
 $('btn').onclick = async () => {
