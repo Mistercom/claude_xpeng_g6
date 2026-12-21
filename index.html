@@ -178,7 +178,7 @@ async function autoConnect(){
 
 $('btn').onclick = async () => {
   try {
-    const d = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: SERVICES });
+    const d = await navigator.bluetooth.requestDevice({ filters: [{ namePrefix: 'IOS-Vlink' }, { namePrefix: 'vLinker' }], optionalServices: SERVICES });
     if (device && device !== d && device.gatt.connected) device.gatt.disconnect();
     use(d);
   } catch (e) { status('ไม่ได้เลือกอุปกรณ์: ' + e.message); }
